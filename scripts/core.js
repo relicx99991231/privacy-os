@@ -493,7 +493,17 @@ const SystemVFS = {
         if (localSource) {
             try {
                 const localListBuf = await localSource.pullRawFilelist(pluginId);
-                if (localListBuf) { LLocal.filelist = JSON.parse(await CoreCrypto.decrypt(localListBuf)); this._migrateLegacyData(LLocal.filelist); }
+                if (localListBuf) { 
+                    LLocal.filelist = JSON.parse(await CoreCrypto.decrypt(localListBuf)); 
+                    this._migrateLegacyData(LLocal.filelist); 
+                    // 【修复】：启动时将本地文件树挂载到核心内存树中
+                    for(let fid in LLocal.filelist) {
+                        if(!L0.filelist[fid]) {
+                            if (LLocal.filelist[fid].deleted > 0) continue;
+                            L0.filelist[fid] = JSON.parse(JSON.stringify(LLocal.filelist[fid]));
+                        }
+                    }
+                }
             } catch (e) { } 
         }
         
@@ -633,13 +643,34 @@ const SystemVFS = {
         SystemUI.showSyncOverlay(window.I18nManager ? I18nManager.t('core.sync_pulling_file') : "Pulling file...");
         try {
             let content = null;
-            const remoteSource = this._getActiveRemoteSource();
-            if (remoteSource) {
+            
+            // 【修复 1】：优先尝试从本地存储（localSource）读取物理文件
+            const localSource = DataSourceManager.get('local_main');
+            if (localSource) {
                 try {
-                    const encDataUint8 = await remoteSource.readPhysicalFile(`${pluginId}/${fileId}`);
-                    if (encDataUint8) content = await CoreCrypto.decrypt(encDataUint8);
-                } catch(e) { } 
+                    const encDataUint8 = await localSource.readPhysicalFile(`${pluginId}/${fileId}`);
+                    if (encDataUint8) {
+                        const tempContent = await CoreCrypto.decrypt(encDataUint8);
+                        const tempHash = await CoreUtils.sha256(tempContent);
+                        // 必须强校验哈希一致性，防止意外读取到旧的未被云端同步覆盖的本地残留文件
+                        if (tempHash === L0.filelist[fileId].sha256) {
+                            content = tempContent;
+                        }
+                    }
+                } catch(e) { }
             }
+            
+            // 【修复 2】：如果本地没读到，或者哈希过期校验失败，再尝试去远程拉取
+            if (content === null) {
+                const remoteSource = this._getActiveRemoteSource();
+                if (remoteSource) {
+                    try {
+                        const encDataUint8 = await remoteSource.readPhysicalFile(`${pluginId}/${fileId}`);
+                        if (encDataUint8) content = await CoreCrypto.decrypt(encDataUint8);
+                    } catch(e) { } 
+                }
+            }
+            
             if (content !== null) {
                 L0.files[fileId] = content;
                 this._touchL0(pluginId); 
